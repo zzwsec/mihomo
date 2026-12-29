@@ -1,0 +1,20 @@
+# Replace the documentation address and password on your own machine.
+mode: rule
+tun:
+  enable: false
+  stack: mips
+proxies:
+  - name: Tsubasa
+    type: tsubasa
+    server: 192.0.2.1
+    port: 15300
+    password: "local-example-only"
+    transport: udp
+    udp: true
+    streams: true
+    paths: 4
+    fec: true
+    harq: true
+    obfs: tls
+rules:
+  - MATCH,Tsubasa

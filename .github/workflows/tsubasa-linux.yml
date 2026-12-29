@@ -1,0 +1,215 @@
+name: Mihomo + official Tsubasa (Linux)
+on:
+  schedule:
+    - cron: '0 20 * * *' # 04:00 Asia/Shanghai (UTC+8)
+  push:
+    branches: [main]
+    paths: ['tsubasa/**']
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild the latest stable pair even if already released'
+        type: boolean
+        default: false
+      tsubasa:
+        description: 'Official Tsubasa release (latest or e.g. 313.43)'
+        default: latest
+        required: true
+
+permissions:
+  contents: read
+concurrency:
+  group: tsubasa-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sources:
+    runs-on: ubuntu-24.04
+    outputs:
+      kernel: ${{ steps.source.outputs.kernel }}
+      mihomo: ${{ steps.source.outputs.mihomo }}
+      tsubasa: ${{ steps.source.outputs.tsubasa }}
+      track: ${{ steps.source.outputs.track }}
+      module: ${{ steps.source.outputs.module }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+          VERSION: ${{ inputs.tsubasa || 'latest' }}
+        run: |
+          set -euo pipefail
+          python3 tsubasa/upstream.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: sources
+    if: needs.sources.outputs.kernel != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      ARCH: ${{ matrix.arch }}
+      MH_TAG: ${{ needs.sources.outputs.mihomo }}
+      TS_TAG: ${{ needs.sources.outputs.tsubasa }}
+      KERNEL: ${{ needs.sources.outputs.kernel }}
+      TS_VERSION: ${{ needs.sources.outputs.module }}
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: go1.27.5+auto
+      GOAMD64: v1
+      GOARM64: v8.0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: MetaCubeX/mihomo
+          ref: ${{ needs.sources.outputs.kernel }}
+          path: kernel
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: kernel/go.sum
+      - name: Integrate official Tsubasa and test local TCP and UDP
+        run: |
+          set -euo pipefail
+          test "$(go env GOARCH)" = "$ARCH"
+          test "$(git -C kernel rev-parse HEAD)" = "$KERNEL"
+          python3 tsubasa/apply.py kernel
+          cd kernel
+          go get "github.com/AFK-in-RL/tsubasa/relay@$TS_VERSION"
+          go test -mod=mod -tags with_gvisor -count=1 -run '^TestTsubasaOfficialRelay$' -v ./adapter
+          go mod verify
+      - name: Build, verify and package
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cd kernel
+          pkg=github.com/metacubex/mihomo/constant
+          built=$(git show -s --format=%cI HEAD)
+          go build -mod=mod -tags with_gvisor -trimpath \
+            -ldflags "-s -w -buildid= -X $pkg.Version=$MH_TAG-tsubasa-$TS_TAG -X $pkg.BuildTime=$built" \
+            -o ../dist/mihomo .
+          test "$(go list -m -f '{{.Version}}' github.com/AFK-in-RL/tsubasa)" = "$TS_VERSION"
+          ts=$(go list -m -f '{{.Dir}}' github.com/AFK-in-RL/tsubasa)
+          cp "$ts/LICENSE" ../dist/TSUBASA-LICENSE
+          cp "$ts/NOTICE" ../dist/TSUBASA-NOTICE
+          cp LICENSE ../dist/MIHOMO-LICENSE
+          cp ../tsubasa/example.yaml ../dist/
+          if [[ "$ARCH" == amd64 ]]; then
+            git ls-files -z --cached --others --exclude-standard |
+              tar -czf ../dist/mihomo-tsubasa-source.tar.gz --null -T - \
+                -C ../dist MIHOMO-LICENSE TSUBASA-LICENSE TSUBASA-NOTICE
+          fi
+          cd ../dist
+          ./mihomo -v
+          ./mihomo -t -d "$RUNNER_TEMP" -f "$PWD/example.yaml"
+          go version -m mihomo > modules.txt
+          grep -F "github.com/AFK-in-RL/tsubasa" modules.txt
+          printf 'MetaCubeX/mihomo %s\nAFK-in-RL/tsubasa %s\nadapter %s\n' "$KERNEL" "$TS_VERSION" "$GITHUB_SHA" > SOURCES
+          gzip -n -c mihomo > "mihomo-linux-$ARCH.gz"
+          sha256sum mihomo "mihomo-linux-$ARCH.gz" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mihomo-tsubasa-linux-${{ matrix.arch }}
+          path: |
+            dist/*
+            !dist/mihomo
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    if: github.repository == 'zzwsec/mihomo' && github.ref == 'refs/heads/main'
+    needs: [sources, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      MH_TAG: ${{ needs.sources.outputs.mihomo }}
+      TS_TAG: ${{ needs.sources.outputs.tsubasa }}
+      TRACK: ${{ needs.sources.outputs.track }}
+      KERNEL: ${{ needs.sources.outputs.kernel }}
+      TS_VERSION: ${{ needs.sources.outputs.module }}
+    steps:
+      - name: Verify both Linux packages and collect release files
+        run: |
+          set -euo pipefail
+          mkdir release
+          for arch in amd64 arm64; do
+            gh run download "$GITHUB_RUN_ID" -n "mihomo-tsubasa-linux-$arch" -D "$arch"
+            file="mihomo-linux-$arch.gz"
+            grep -Fx "adapter $GITHUB_SHA" "$arch/SOURCES"
+            grep -Fx "MetaCubeX/mihomo $KERNEL" "$arch/SOURCES"
+            grep -Fx "AFK-in-RL/tsubasa $TS_VERSION" "$arch/SOURCES"
+            (cd "$arch" && sha256sum -c --ignore-missing SHA256SUMS && gzip -t "$file")
+            cp "$arch/$file" release/
+          done
+          for file in SOURCES MIHOMO-LICENSE TSUBASA-LICENSE TSUBASA-NOTICE example.yaml; do
+            cmp "amd64/$file" "arm64/$file"
+          done
+          cp amd64/mihomo-tsubasa-source.tar.gz release/
+          cd release
+          tar -tzf mihomo-tsubasa-source.tar.gz > ../files.txt
+          grep -Fx adapter/outbound/tsubasa.go ../files.txt
+          for file in MIHOMO-LICENSE TSUBASA-LICENSE TSUBASA-NOTICE; do
+            tar -xOzf mihomo-tsubasa-source.tar.gz "$file" | cmp - "../amd64/$file"
+          done
+          sha256sum mihomo-linux-amd64.gz mihomo-linux-arm64.gz mihomo-tsubasa-source.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish a versioned GitHub Release
+        run: |
+          set -euo pipefail
+          tag="mihomo-$MH_TAG-tsubasa-$TS_TAG"
+          title="Mihomo $MH_TAG + Tsubasa $TS_TAG"
+          files=(mihomo-linux-amd64.gz mihomo-linux-arm64.gz mihomo-tsubasa-source.tar.gz SHA256SUMS)
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name' > tags.txt
+          # Reuse historical releases when rebuilding an older version pair.
+          if ! grep -Fxq "$tag" tags.txt; then
+            legacy=$(awk -v t="$tag" 'index($0,t "-r")==1 && substr($0,length(t)+3) ~ /^[0-9]+$/ {print; exit}' tags.txt)
+            if [[ -n "$legacy" ]]; then
+              tag="$legacy"
+            elif [[ "$TRACK" != true ]]; then
+              tag="manual-$tag"
+            fi
+          fi
+          cat > notes.md <<EOF
+          Linux ARM64 和 AMD64 构建。下载对应的 .gz 文件，使用 SHA256SUMS 校验后解压。
+
+          - [Mihomo $MH_TAG](https://github.com/MetaCubeX/mihomo/releases/tag/$MH_TAG)
+          - [Tsubasa $TS_TAG](https://github.com/AFK-in-RL/tsubasa/releases/tag/$TS_TAG)
+          - [适配代码](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/tsubasa) · [构建记录](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+          - [节点示例](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/tsubasa/example.yaml) · 集成源码和许可文件见 mihomo-tsubasa-source.tar.gz。
+
+          仅供非商业使用。[Mihomo 许可证](https://github.com/MetaCubeX/mihomo/blob/$KERNEL/LICENSE) · [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/)
+          EOF
+          echo >> notes.md
+          cat amd64/TSUBASA-NOTICE >> notes.md
+          if grep -Fxq "$tag" tags.txt; then
+            # --clobber removes the old assets first. Keep a verified rollback copy.
+            gh release download "$tag" --dir previous
+            (cd previous && sha256sum -c SHA256SUMS)
+            if ! gh release upload "$tag" "${files[@]/#/release/}" --clobber; then
+              gh release upload "$tag" "${files[@]/#/previous/}" --clobber
+              exit 1
+            fi
+            gh release edit "$tag" --title "$title" --notes-file notes.md
+          else
+            gh release create "$tag" "${files[@]/#/release/}" --target "$GITHUB_SHA" --latest="$TRACK" \
+              --title "$title" --notes-file notes.md
+          fi
+          echo "[Release $tag](https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
